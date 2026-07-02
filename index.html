@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>منقي الصوت AI - يقبل أي صيغة</title>
+<style>
+:root{--bg:#0b1020;--card:#111827;--accent:#38bdf8;--text:#e5e7eb;--talk:#22c55e}
+body{font-family:"Tajawal",system-ui;background:var(--bg);color:var(--text);margin:0;padding:12px}
+.container{max-width:760px;margin:auto;background:var(--card);padding:16px;border-radius:14px}
+h1{font-size:18px;margin:0 0 6px;text-align:center;color:var(--accent)}
+.sub{font-size:12px;text-align:center;opacity:.7;margin-bottom:12px}
+.btn{background:var(--accent);color:#0b1020;border:0;padding:12px;border-radius:10px;font-weight:800;width:100%;margin:6px 0}
+input[type=file]{display:none}
+.file{border:1.5px dashed #334155;border-radius:12px;padding:14px;text-align:center;cursor:pointer}
+.row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin:10px 0}
+label{font-size:12px;display:flex;justify-content:space-between;margin-bottom:4px}
+input[type=range]{width:100%}
+audio{width:100%;margin-top:8px}
+canvas{width:100%;height:90px;background:#0f172a;border-radius:10px;cursor:pointer;margin-top:10px}
+.tag{background:#1f2937;padding:6px 10px;border-radius:8px;font-size:12px;text-align:center;cursor:pointer;border:1px solid #334155}
+.tag.active{border-color:var(--accent);background:#0f172a}
+.status{font-size:12px;text-align:center;margin-top:8px;min-height:18px}
+.bar{height:6px;background:#1f2937;border-radius:5px;overflow:hidden}
+.fill{height:100%;width:0;background:var(--accent);transition:.2s}
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>🎙️ منقي الصوت AI - أي صيغة</h1>
+  <p class="sub">ارفع MP3 / M4A / WAV / 3GP. من 10 ثواني إلى 5 ساعات. يحول ويشتغل لحاله</p>
+
+  <label class="file" for="file">📂 ارفع أي ملف صوتي من الجوال</label>
+  <input id="file" type="file" accept="audio/*">
+
+  <div style="display:flex;gap:8px;margin:10px 0">
+    <div class="tag active" data-mode="whisper">🔊 همس</div>
+    <div class="tag" data-mode="normal">🎤 عادي</div>
+    <div class="tag" data-mode="max">🚫 إزالة قصوى</div>
+  </div>
+
+  <div class="row">
+    <div><label><span>إزالة ضوضاء</span><span id="nrV">70%</span></label><input id="nr" type="range" min="0" max="100" value="70"></div>
+    <div><label><span>رفع الهمس</span><span id="gV">3.0x</span></label><input id="g" type="range" min="1" max="6" step="0.1" value="3.0"></div>
+    <div><label><span>وضوح</span><span id="clV">6dB</span></label><input id="cl" type="range" min="0" max="12" value="6"></div>
+  </div>
+
+  <canvas id="wave" width="760" height="90"></canvas>
+  <audio id="orig" controls style="display:none"></audio>
+  <audio id="clean" controls style="display:none"></audio>
+  <button id="dl" class="btn" style="display:none">⬇️ تحميل WAV</button>
+
+  <div class="bar"><div id="fill" class="fill"></div></div>
+  <div id="status" class="status">بانتظار الملف...</div>
+</div>
+
+<script type="module">
+import { FFmpeg } from 'https://cdn.skypack.dev/@ffmpeg/ffmpeg@0.12.6';
+import { toBlobURL, fetchFile } from 'https://cdn.skypack.dev/@ffmpeg/util@0.12.1';
+import { RNNoise } from 'https://cdn.skypack.dev/@rtc4all/rnnoise-wasm@1.0.2';
+
+const FRAME = 480;
+let rn, ac, ffmpeg, mode='whisper';
+const $ = s=>document.querySelector(s);
+const nr = $('#nr'), g = $('#g'), cl = $('#cl');
+nr.oninput=()=>nrV.textContent=nr.value+'%';
+g.oninput=()=>gV.textContent=g.value+'x';
+cl.oninput=()=>clV.textContent=cl.value+'dB';
+
+document.querySelectorAll('.tag').forEach(t=>{
+  t.onclick=()=>{document.querySelectorAll('.tag').forEach(x=>x.classList.remove('active'));t.classList.add('active');mode=t.dataset.mode;applyMode();}
+});
+function applyMode(){
+  if(mode==='whisper'){nr.value=70; g.value=3.0; cl.value=6;}
+  if(mode==='normal'){nr.value=50; g.value=1.8; cl.value=3;}
+  if(mode==='max'){nr.value=90; g.value=2.5; cl.value=8;}
+  nr.dispatchEvent(new Event('input')); g.dispatchEvent(new Event('input')); cl.dispatchEvent(new Event('input'));
+}
+
+$('#file').onchange = async e=>{
+  const file = e.target.files[0]; if(!file) return;
+  $('#orig').src = URL.createObjectURL(file); $('#orig').style.display='block';
+  await run(file);
+};
+
+async function run(file){
+  status('1/3 جاري تحميل المحركات...');
+  if(!ffmpeg){ ffmpeg = new FFmpeg(); await ffmpeg.load({coreURL: await toBlobURL('https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js', 'text/javascript')}); }
+  if(!rn) rn = await RNNoise.create();
+  if(!ac) ac = new AudioContext({sampleRate:48000});
+
+  // 1. التحويل التلقائي: أي صيغة -> WAV 48kHz PCM
+  status('2/3 جاري تحويل الملف لـ WAV...');
+  ffmpeg.writeFile('in', await fetchFile(file));
+  await ffmpeg.exec(['-i','in','-ar','48000','-ac','1','-f','wav','out.wav']);
+  const wavData = await ffmpeg.readFile('out.wav');
+  const wavBlob = new Blob([wavData], {type:'audio/wav'});
+
+  // 2. التنقية بالقطع عشان 5 ساعات
+  status('3/3 جاري التنقية بوضع الهمس...');
+  const reader = wavBlob.stream().getReader();
+  const chunks=[], levels=[]; let processed=0;
+  const total = wavBlob.size;
+
+  while(true){
+    const {done, value} = await reader.read();
+    if(done) break;
+    const pcm = await decodeWavChunk(value);
+    const {clean, hasSpeech} = whisperChain(pcm, nr.value/100, parseFloat(g.value), parseFloat(cl.value));
+    chunks.push(clean); levels.push(hasSpeech);
+    processed += value.length;
+    $('#fill').style.width = Math.min(100, processed/total*100) + '%';
+    status(`تنقية... ${Math.round(processed/total*100)}%`);
+    if(chunks.length%40===0) drawWave(levels);
+  }
+
+  const cleanBuf = merge(chunks);
+  const cleanBlob = toWav(cleanBuf);
+  $('#clean').src = URL.createObjectURL(cleanBlob); $('#clean').style.display='block'; $('#dl').style.display='block';
+  $('#dl').onclick=()=>download(cleanBlob,'clean.wav');
+  drawWave(levels, true);
+  status('تم ✅ أي صيغة اشتغلت والصوت البشري واضح');
+}
+
+// نفس سلسلة الهمس من النسخة اللي فاتت
+function whisperChain(pcm, nrAmount, gainAmount, clarityDb){
+  const out = new Float32Array(pcm.length); let voiceScore=0; let hpPrev=0; const hpCoef=0.995;
+  for(let i=0;i<pcm.length;i+=FRAME){
+    let frame = pcm.slice(i,i+FRAME); if(frame.length<FRAME) break;
+    for(let j=0;j<frame.length;j++){ const s = frame[j]-hpPrev*hpCoef; hpPrev=s; frame[j]=s; } // HPF 80Hz
+    const cleanFrame = rn.process(frame);
+    const rms = Math.sqrt(cleanFrame.reduce((a,b)=>a+b*b,0)/FRAME); const gate = rms > 0.003? 1 : 0.2;
+    const eqGain = Math.pow(10, clarityDb/20);
+    for(let j=0;j<FRAME;j++){ let s = cleanFrame[j] * gate * eqGain; s = Math.tanh(s * gainAmount * 0.6); out[i+j]=s; voiceScore+=Math.abs(cleanFrame[j]); }
+  }
+  return {clean:out, hasSpeech: voiceScore>1.0?1:0};
+}
+
+function drawWave(levels, final=false){
+  const cvs = $('#wave'), ctx=cvs.getContext('2d'); const w=cvs.width, h=cvs.height; ctx.clearRect(0,0,w,h);
+  const barW = w/levels.length;
+  levels.forEach((v,i)=>{ const x=i*barW; const barH = v? h*0.9 : h*0.15; ctx.fillStyle = v? '#22c55e' : '#1f2937'; ctx.fillRect(x, h-barH, Math.max(1,barW-1), barH); });
+  if(final) cvs.onclick = e=>{ const idx=Math.floor(e.offsetX/barW); $('#clean').currentTime = idx*0.5; $('#clean').play(); };
+}
+
+function merge(arr){ const len=arr.reduce((a,b)=>a+b.length,0); const out=new Float32Array(len); let o=0; arr.forEach(a=>{out.set(a,o);o+=a.length}); return out;}
+function toWav(f32){ const len=f32.length*2, buf=new ArrayBuffer(44+len), v=new DataView(buf);
+  const w=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i))};
+  w(0,'RIFF');v.setUint32(4,36+len,1);w(8,'WAVE');w(12,'fmt ');v.setUint32(16,16,1);v.setUint16(20,1,1);v.setUint16(22,1,1);
+  v.setUint32(24,48000,1);v.setUint32(28,96000,1);v.setUint16(32,2,1);v.setUint16(34,16,1);w(36,'data');v.setUint32(40,len,1);
+  let p=44; for(let i=0;i<f32.length;i++){let s=Math.max(-1,Math.min(1,f32[i]));v.setInt16(p,s<0?s*0x8000:s*0x7FFF,1);p+=2;}
+  return new Blob([buf],{type:'audio/wav'});}
+function download(b,n){const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=n;a.click();}
+function status(t){$('#status').textContent=t;}
+
+// فك WAV بالقطع بدون تحميل كله
+async function decodeWavChunk(u8){
+  const buf = await ac.decodeAudioData(u8.slice(0).buffer);
+  return buf.getChannelData(0);
+}
+</script>
+</body>
+</html>
